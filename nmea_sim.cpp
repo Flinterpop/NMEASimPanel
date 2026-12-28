@@ -69,7 +69,7 @@ static void clock_add_seconds(NmeaSim *s, uint32_t secs) {
   }
 }
 
-void nmea_sim_tick(NmeaSim *s, float dt_sec) {
+void nmea_sim_move(NmeaSim *s, float dt_sec) {
   assert(s != NULL);
   assert(dt_sec > 0.0f);
 
@@ -92,8 +92,45 @@ void nmea_sim_tick(NmeaSim *s, float dt_sec) {
   s->heading_deg += s->turn_rate_dps * dt_sec;
   while (s->heading_deg >= 360.0f) { s->heading_deg -= 360.0f; }
   while (s->heading_deg <    0.0f) { s->heading_deg += 360.0f; }
+}
 
+void nmea_sim_tick(NmeaSim *s, float dt_sec) {
+  assert(s != NULL);
+  assert(dt_sec > 0.0f);
+  nmea_sim_move(s, dt_sec);
   clock_add_seconds(s, (uint32_t)(dt_sec + 0.5f));
+}
+
+/* Days since 1970-01-01 to a civil date, by the era arithmetic (no loop, no
+ * library, no time zone): 400 years are 146097 days, and counting the year from
+ * 1 March puts the leap day last. */
+bool nmea_sim_set_utc(NmeaSim *s, int64_t unix_sec) {
+  assert(s != NULL);
+  const int64_t k2000 = 946684800;    /* 2000-01-01 00:00:00 */
+  const int64_t k2100 = 4102444800;   /* 2100-01-01 00:00:00 */
+  if (unix_sec < k2000 || unix_sec >= k2100) { return false; }
+
+  const int64_t days = unix_sec / 86400;
+  const uint32_t rem = (uint32_t)(unix_sec % 86400);
+  const int64_t z   = days + 719468;              /* days since 0000-03-01 */
+  const int64_t era = z / 146097;
+  const uint32_t doe = (uint32_t)(z - era * 146097);                  /* 0..146096 */
+  const uint32_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+  const uint32_t doy = doe - (365 * yoe + yoe / 4 - yoe / 100);       /* from 1 March */
+  const uint32_t mp  = (5 * doy + 2) / 153;                           /* 0 = March */
+  const uint32_t day = doy - (153 * mp + 2) / 5 + 1;
+  const uint32_t month = (mp < 10) ? mp + 3 : mp - 9;
+  const uint32_t year = (uint32_t)(era * 400) + yoe + ((month <= 2) ? 1u : 0u);
+  assert(year >= 2000 && year <= 2099);
+  assert(month >= 1 && month <= 12 && day >= 1 && day <= 31);
+
+  s->year   = (uint16_t)year;
+  s->month  = (uint8_t)month;
+  s->day    = (uint8_t)day;
+  s->hour   = (uint8_t)(rem / 3600u);
+  s->minute = (uint8_t)((rem % 3600u) / 60u);
+  s->second = (uint8_t)(rem % 60u);
+  return true;
 }
 
 uint8_t nmea_checksum(const char *sentence) {

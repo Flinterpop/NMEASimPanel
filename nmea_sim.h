@@ -36,7 +36,8 @@ typedef struct {
   uint8_t fix_quality;   /* GGA fix indicator (0=none,1=GPS) */
   uint8_t num_sats;
 
-  /* Synthetic UTC clock, advanced by nmea_sim_tick(). */
+  /* UTC clock: synthetic and advanced by nmea_sim_tick(), or set from a real
+   * clock each second with nmea_sim_set_utc(). */
   uint16_t year;         /* full year, e.g. 2026 */
   uint8_t  month;        /* 1..12 */
   uint8_t  day;          /* 1..31 */
@@ -54,6 +55,16 @@ void nmea_sim_defaults(NmeaSim *s);
  * worth of travel at the current speed/heading, then apply turn_rate.
  * dt_sec must be > 0. */
 void nmea_sim_tick(NmeaSim *s, float dt_sec);
+
+/* Advance the position and heading only, by dt_sec of travel; the clock is left
+ * alone. For a caller that takes its time from a real clock (nmea_sim_set_utc).
+ * dt_sec must be > 0. */
+void nmea_sim_move(NmeaSim *s, float dt_sec);
+
+/* Set the clock from UTC as seconds since 1970-01-01 00:00:00 (what time()
+ * returns: no leap seconds). Returns false, leaving the clock alone, for a time
+ * outside the years 2000 to 2099, which is all a two-digit RMC year can say. */
+bool nmea_sim_set_utc(NmeaSim *s, int64_t unix_sec);
 
 /* Sentence builders. Each writes a NUL-terminated "$....*CS" (no CR/LF) into
  * out and returns its length, or -1 on bad args / overflow. */

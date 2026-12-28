@@ -42,6 +42,28 @@
   #define HAVE_AIS_LOGS 0
 #endif
 
+/* Real UTC over Wi-Fi (SNTP). With a wifi_secrets.h beside the sketch the panel
+ * joins that network, takes UTC from a time server, and from then on sends each
+ * second's sentences as that UTC second begins, carrying that second -- what a
+ * real receiver does. Without the file (it is gitignored: credentials, public
+ * repo) or before the first sync, the clock is the free-running synthetic one.
+ * wifi_secrets.example.h shows the three lines the file holds. */
+#if defined(__has_include)
+  #if __has_include("wifi_secrets.h")
+    #include "wifi_secrets.h"
+    #include <WiFi.h>
+    #include <sys/time.h>
+    #include <time.h>
+    #define HAVE_WIFI_TIME 1
+  #endif
+#endif
+#ifndef HAVE_WIFI_TIME
+  #define HAVE_WIFI_TIME 0
+#endif
+#if HAVE_WIFI_TIME && !defined(NTP_SERVER)
+  #define NTP_SERVER "pool.ntp.org"
+#endif
+
 /* ---- Configuration ------------------------------------------------ */
 
 #define NMEA_DEBUG      0      /* 1 = also print status to Serial0 (dirties NMEA) */
@@ -121,6 +143,8 @@ static NmeaSim  g_sim;
 static AisSim   g_ais;
 static AisPlay  g_play;
 static bool     g_running = false;     /* set by START/STOP */
+static bool     g_utc_synced = false;  /* the sentence time is real UTC (SNTP) */
+static const char *time_source_text(void);
 static bool     g_ais_on  = true;      /* AIS traffic on the shared link */
 /* 0 = simulated targets, 1..AIS_LOG_COUNT = replay AIS_LOGS[n-1]. GPS is
  * generated either way; playback only ever substitutes the AIS source. */
@@ -558,10 +582,10 @@ static void ui_timer(lv_timer_t *t) {
     lv_obj_scroll_to_y(g_log, LV_COORD_MAX, LV_ANIM_OFF);  /* stick to bottom */
     g_log_dirty = false;
   }
-  char s[112];
-  snprintf(s, sizeof(s), "%s  %02u:%02u:%02u  gps=%lu ais=%lu  %.5f, %.5f",
+  char s[144];
+  snprintf(s, sizeof(s), "%s  %02u:%02u:%02u %s  gps=%lu ais=%lu  %.5f, %.5f",
            g_running ? "RUNNING" : "stopped",
-           g_sim.hour, g_sim.minute, g_sim.second,
+           g_sim.hour, g_sim.minute, g_sim.second, time_source_text(),
            (unsigned long)g_sim.sentence_count,
            (unsigned long)g_ais.sentence_count,
            g_sim.lat_deg, g_sim.lon_deg);
@@ -599,11 +623,18 @@ static void ui_timer(lv_timer_t *t) {
  * 38400 baud is 3840 B/s, and 32 AIS plus 4 GPS sentences is roughly 1800. */
 #define AIS_LINES_PER_TICK 32
 
-static void emit_once(void) {
+/* utc_sec > 0: real UTC is known, this is the second now beginning, and dt is
+ * the whole seconds since the last one sent. utc_sec == 0: no real time, so the
+ * synthetic clock advances by dt with the position. */
+static void emit_once(int64_t utc_sec, float dt) {
   static char gps_lines[8][NMEA_LINE_MAX];
   static char ais_lines[AIS_LINES_PER_TICK][AIS_LINE_MAX];
 
-  nmea_sim_tick(&g_sim, (float)EMIT_PERIOD_MS / 1000.0f);
+  if (utc_sec > 0 && nmea_sim_set_utc(&g_sim, utc_sec)) {
+    nmea_sim_move(&g_sim, dt);
+  } else {
+    nmea_sim_tick(&g_sim, dt);
+  }
   const int n = nmea_sim_build_enabled(&g_sim, g_enable_mask, gps_lines, 8);
   for (int i = 0; i < n; i++) {
     Serial0.print(gps_lines[i]);
@@ -614,7 +645,6 @@ static void emit_once(void) {
 
   if (!g_ais_on) { return; }
 
-  const float dt = (float)EMIT_PERIOD_MS / 1000.0f;
   int m = 0;
 
 #if HAVE_AIS_LOGS
@@ -640,6 +670,52 @@ static void emit_once(void) {
 
 /* ------------------------------------------------------------------- */
 
+/* ---- Real time ------------------------------------------------------ */
+
+/* Start joining the network and asking for the time. Returns at once: the
+ * link and the first answer arrive in the background, and utc_now() says when. */
+static void net_time_begin(void) {
+#if HAVE_WIFI_TIME
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  configTime(0, 0, NTP_SERVER);   /* UTC: no zone, no daylight saving */
+#endif
+}
+
+/* Where the sentence time comes from, for the status line. While it is the
+ * synthetic clock in a build that has Wi-Fi, say how far the link has got, so
+ * a wrong network name can be told from a time server that does not answer. */
+static const char *time_source_text(void) {
+  if (g_utc_synced) { return "UTC"; }
+#if HAVE_WIFI_TIME
+  switch (WiFi.status()) {
+    case WL_CONNECTED:      return "sim (Wi-Fi joined, no time yet)";
+    case WL_NO_SSID_AVAIL:  return "sim (Wi-Fi: network not found)";
+    case WL_CONNECT_FAILED: return "sim (Wi-Fi: refused, password?)";
+    default:                return "sim (Wi-Fi: not joined)";
+  }
+#else
+  return "sim";
+#endif
+}
+
+/* The current UTC second, once a time server has answered. The system clock
+ * keeps running from the last answer if the link drops, so this stays true. */
+static bool utc_now(int64_t *sec) {
+#if HAVE_WIFI_TIME
+  struct timeval tv;
+  const int64_t kSane = 1767225600;   /* 2026-01-01: before this the clock was never set */
+  if (gettimeofday(&tv, nullptr) == 0 && (int64_t)tv.tv_sec >= kSane) {
+    *sec = (int64_t)tv.tv_sec;
+    return true;
+  }
+#else
+  (void)sec;
+#endif
+  return false;
+}
+
 void setup(void) {
   /* A burst of up to AIS_LINES_PER_TICK sentences is ~1600 bytes, which at
    * 4800 baud is over three seconds of wire time. With the default TX buffer
@@ -662,19 +738,40 @@ void setup(void) {
   if (!lvgl_begin())        { return; }
 
   build_ui();
+  net_time_begin();
   lv_timer_create(ui_timer, 250, nullptr);
   lv_timer_handler();
   bsp_backlight_set(255);
 }
 
 void loop(void) {
-  static uint32_t last_emit = 0;
+  static uint32_t next_emit = 0;   /* free-running: when the next second is due */
+  static int64_t  last_utc  = 0;   /* real time: the last UTC second seen */
   lv_timer_handler();
 
   const uint32_t now = millis();
-  if (g_running && (now - last_emit) >= EMIT_PERIOD_MS) {
-    last_emit = now;
-    emit_once();
+  int64_t utc = 0;
+  if (utc_now(&utc)) {
+    /* Real time: send as each UTC second begins. A second missed while the UI
+     * was busy is made up in the position (at most five), never in the count of
+     * sentences. */
+    g_utc_synced = true;
+    if (utc != last_utc) {
+      int64_t gone = (last_utc > 0) ? (utc - last_utc) : 1;
+      if (gone < 1) { gone = 1; }
+      if (gone > 5) { gone = 5; }
+      last_utc = utc;
+      next_emit = now + EMIT_PERIOD_MS;
+      if (g_running) { emit_once(utc, (float)gone); }
+    }
+  } else if (g_running && (int32_t)(now - next_emit) >= 0) {
+    /* No real time: one second per period, each due a period after the last was
+     * DUE, so the time the loop takes does not stretch the second (it did, by
+     * about 0.7%, while each was timed from when the last was sent). After a
+     * stop or a long stall it restarts from now. */
+    next_emit = ((now - next_emit) > EMIT_PERIOD_MS) ? (now + EMIT_PERIOD_MS)
+                                                     : (next_emit + EMIT_PERIOD_MS);
+    emit_once(0, (float)EMIT_PERIOD_MS / 1000.0f);
   }
   delay(5);
 }

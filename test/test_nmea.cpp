@@ -57,6 +57,36 @@ int main(void) {
     printf("  clock now %02u:%02u:%02u (expect 20:43:10)\n", s.hour, s.minute, s.second);
     if (!(s.hour == 20 && s.minute == 43 && s.second == 10)) { printf("  [FAIL] clock\n"); g_fail++; }
 
+    printf("== clock from a real UTC (nmea_sim_set_utc) ==\n");
+    struct { long long t; int y, mo, d, h, mi, se; } kUtc[] = {
+        { 946684800LL, 2000, 1, 1, 0, 0, 0 },      /* the first second taken */
+        { 951782400LL, 2000, 2, 29, 0, 0, 0 },     /* a leap day in a century year */
+        { 1798424881LL, 2026, 12, 28, 2, 28, 1 },  /* an ordinary evening */
+        { 1835395199LL, 2028, 2, 28, 23, 59, 59 }, /* the second before a leap day */
+        { 1835395200LL, 2028, 2, 29, 0, 0, 0 },
+        { 4102444799LL, 2099, 12, 31, 23, 59, 59 } /* the last second taken */
+    };
+    for (int i = 0; i < 6; i++) {
+        const bool ok = nmea_sim_set_utc(&s, kUtc[i].t) && s.year == kUtc[i].y && s.month == kUtc[i].mo &&
+                        s.day == kUtc[i].d && s.hour == kUtc[i].h && s.minute == kUtc[i].mi &&
+                        s.second == kUtc[i].se;
+        printf("  [%s] %lld -> %04u-%02u-%02u %02u:%02u:%02u\n", ok ? "PASS" : "FAIL", kUtc[i].t,
+               s.year, s.month, s.day, s.hour, s.minute, s.second);
+        if (!ok) g_fail++;
+    }
+    /* Out of range: refused, and the clock is left where it was. */
+    const bool early = nmea_sim_set_utc(&s, 946684799LL), late = nmea_sim_set_utc(&s, 4102444800LL);
+    if (early || late || s.year != 2099 || s.second != 59) { printf("  [FAIL] out-of-range time taken\n"); g_fail++; }
+    else printf("  [PASS] 1999 and 2100 refused, clock untouched\n");
+    /* nmea_sim_move moves and leaves the clock alone; the sentence carries the set time. */
+    (void)nmea_sim_set_utc(&s, 1798424881LL);
+    const double latm = s.lat_deg;
+    nmea_sim_move(&s, 1.0f);
+    nmea_build_rmc(&s, buf, sizeof(buf)); check_line("RMC", buf);
+    if (!(s.lat_deg > latm) || s.second != 1 || strstr(buf, "$GPRMC,022801,A,") == NULL || strstr(buf, ",281226,") == NULL) {
+        printf("  [FAIL] move changed the clock, or RMC does not carry the set time\n"); g_fail++;
+    } else printf("  [PASS] move leaves the clock; RMC says 022801 on 281226\n");
+
     printf("\n%s (%d failures)\n", g_fail ? "FAILED" : "ALL PASS", g_fail);
     return g_fail ? 1 : 0;
 }

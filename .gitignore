@@ -3,6 +3,8 @@ test/*.exe
 test/*.obj
 test/*.pdb
 test/*.ilk
+pc/*.exe
+pc/*.obj
 *.obj
 
 # Arduino build output
@@ -18,6 +20,9 @@ build/
 #     pwsh tools/make_ais_log.ps1
 # The sketch builds without it; playback is simply unavailable.
 ais_log.h
+
+# Wi-Fi credentials for the real-time clock. Never commit: this repo is public.
+wifi_secrets.h
 
 # Panel photographs (several MB each)
 panelPhoto*.jpeg

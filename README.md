@@ -36,6 +36,12 @@ emitted `$GPRMC` + `$GPGGA` at 1 Hz with no UI.
 - **Selectable baud**: 4800 / 9600 / 38400, switchable live
 - **Live scrolling log** of every sentence as it is sent
 - **Dead-reckoned motion** — own ship and every AIS target advance each tick
+- **Real UTC, optionally** — given Wi-Fi credentials, the panel takes UTC from a
+  time server and sends each second's sentences as that second begins, carrying
+  that second. Without them the clock is a synthetic one (see
+  [The clock](#the-clock))
+- **A PC version** — `pc/nmeagen.exe` sends the same sentences from a PC COM
+  port, timed by the PC's UTC clock (see [PC generator](#pc-generator))
 
 ### GPS and AIS share one link
 
@@ -159,8 +165,16 @@ anything it would overwrite is backed up to `.bak` first.
 | `TAMC_GT911` | **1.0.2** | Arduino library index ([source](https://github.com/TAMCTec/gt911-arduino)) |
 | `PCA9557-arduino` | **1.0.0** | Arduino library index |
 
+> **`PCA9557-arduino` 1.0.0 from the library index is not the library this
+> sketch was built with** (found 27 Dec 2026). The index copy has no
+> `setState` / `setMode`, so `crowpanel_bsp.cpp` does not compile against it.
+> The one that works is Patryk Wagner's PCA9557 driver (its header says "based
+> on Nadav Matalon's PCA9536 driver"), which reports the same name and version.
+> Until the script installs that one, copy it into the sketchbook by hand.
+
 Versions are pinned because these are what the project was built and tested
-against. Newer ones may work but are unverified — in particular the ESP32 core
+against. The real-time and PC-generator change of 27 Dec 2026 was compiled with
+core 3.3.11, one patch on from the pin. Newer ones may work but are unverified — in particular the ESP32 core
 moved to IDF 5.5, which is what broke LovyanGFX for this board.
 
 ### Manual setup
@@ -265,8 +279,60 @@ from source, which is what we want.
 | STOP | Halts transmission and motion; position is retained |
 | RESET | Stops, restores defaults, clears the log |
 
-The green status line shows run state, simulated UTC, sentence count, and the
-current position.
+The green status line shows run state, the sentence time and where it comes
+from (`UTC` = real time from a time server, `sim` = the synthetic clock),
+sentence count, and the current position.
+
+### The clock
+
+A consumer that treats the sentence time as true time needs it to *be* true
+time. One that time-tags its own messages with it, for instance, will be wrong
+by however far the simulator's clock is from the real one. The panel has two
+clocks:
+
+**Synthetic (the default).** Starts at 20:43:00 on 23 Jul 2026 on every boot
+and adds one second per set of sentences. It was never the time of day, and
+until this was fixed it also ran slow: each second was timed from when the last
+set was *sent*, so the time the loop took was added to every one. Measured
+against a PC over nine minutes it lost 0.44 s a minute. Each second is now due
+one second after the last was *due*, so it should keep the crystal's rate (not
+yet measured on the panel), but it is still not the time of day.
+
+**Real UTC over Wi-Fi.** Copy `wifi_secrets.example.h` to `wifi_secrets.h`, put
+the network name and password in it, and rebuild. The panel joins that network
+at boot and asks a time server (SNTP; `pool.ntp.org` unless `NTP_SERVER` names
+another, such as a PC or router on an isolated bench network). Once it has an
+answer the status line says `UTC`, and from then on each second's sentences
+leave as that UTC second begins and carry that second and the real date. If
+the link drops afterwards the panel's own clock carries on from the last
+answer. Until the first answer, and with no `wifi_secrets.h`, the synthetic
+clock is used and the status line says `sim`, followed in a Wi-Fi build by how
+far the link has got:
+
+| Status line | Meaning |
+|---|---|
+| `UTC` | Synced: the time shown and sent is real UTC |
+| `sim (Wi-Fi: network not found)` | The name in `wifi_secrets.h` is not visible. Mistyped, or a 5 GHz-only network: the ESP32 radio is 2.4 GHz only |
+| `sim (Wi-Fi: refused, password?)` | The network refused the panel |
+| `sim (Wi-Fi: not joined)` | Still trying. If it stays, treat it as a name or password problem |
+| `sim (Wi-Fi joined, no time yet)` | On the network, no answer from the time server. If it stays, name a reachable one with `NTP_SERVER` |
+
+Measured on the panel (28 Dec 2026, 40 consecutive seconds, read on a PC whose
+own offset from the same time server was measured alongside): each `$GPRMC`
+arrived about 35 ms after the UTC second it carries, steady to within 6 ms, with
+no second missed or repeated.
+
+`wifi_secrets.h` is gitignored. **Never commit it: this repository is public.**
+
+The Wi-Fi stack takes the sketch from about 42% to 87% of the default 1.2 MB
+application partition, which leaves no room for the compiled-in AIS recordings
+(another 310 KB). To have both, build and upload with the 2 MB partition:
+
+```
+esp32:esp32:elecrow_crowpanel_7:PSRAM=enabled,PartitionScheme=no_ota
+```
+
+That build is 67% of 2 MB.
 
 ### Example output
 
@@ -290,7 +356,9 @@ $GPGLL,4515.6805,N,06429.4965,W,204312,A,A*56
 | `crowpanel_bsp.h/.cpp` | Board support: RGB panel, GT911 touch, backlight |
 | `AIS_Recordings/` | Recorded `.ais` captures used by playback |
 | `tools/make_ais_log.ps1` | Generates `ais_log.h` from those captures |
-| `test/test_nmea.cpp` | Host-side test for the GPS core |
+| `test/test_nmea.cpp` | Host-side test for the GPS core, including the clock set from a real UTC |
+| `pc/nmeagen.cpp` | The PC generator: the GPS core on a COM port, timed by the PC's UTC clock |
+| `wifi_secrets.example.h` | Template for the gitignored `wifi_secrets.h` (Wi-Fi name, password, time server) |
 | `test/test_ais.cpp` | Host-side test for the AIS core, with golden vectors |
 | `test/test_play.cpp` | Host-side test for playback pacing and log parsing |
 | `env/` | Toolchain reconstruction: setup script, `lv_conf.h`, `boards.local.txt` |
@@ -331,6 +399,43 @@ Straight-line dead reckoning: each tick advances position by
 `turn_rate_dps` exists in the state and is 0 by default. Set it non-zero for
 the circular track the original `ad_GPS_SerialSim` produced; it is not exposed
 in the UI yet.
+
+---
+
+## PC generator
+
+`pc/nmeagen.exe` is the same GPS core (`nmea_sim.cpp`) run on a PC: RMC, GGA,
+VTG and GLL once a second out a COM port, each set leaving as the PC's UTC
+second begins and carrying that second. Use it when the application under test
+needs the sentence time to agree with a clock the PC shares with other
+equipment, and the panel has no network to take the time from.
+
+It writes to one end of a COM port pair (a virtual null-modem pair, or two
+USB serial adapters wired back to back); the application opens the other end.
+
+```bat
+pc\build.bat
+pc\nmeagen.exe COM1
+pc\nmeagen.exe COM1 baud=9600 lat=44.65 lon=-63.57 alt=300 speed=150 heading=90 turn=1
+```
+
+| Argument | Meaning |
+|---|---|
+| `COMx` | The port to write to (required, first) |
+| `baud=` | 4800 to 115200; default 9600 |
+| `lat=` `lon=` | Start position, decimal degrees, north and east positive |
+| `alt=` | Altitude, metres MSL |
+| `speed=` | Knots |
+| `heading=` | Course over ground, degrees true |
+| `turn=` | Degrees per second; 0 is a straight line |
+| `offset=` | Seconds added to the PC's UTC, for equipment whose clock is not the PC's |
+| `for=` | Stop after this many seconds; default is until Ctrl+C |
+
+Anything not given takes the panel's default. GPS only: no AIS. Measured across
+a virtual COM pair, each second's first sentence arrived 0 to 2 ms after the
+PC's UTC second began. It is as right as the PC's clock, and no more: the PC
+this was measured on turned out to be 0.19 s behind a time server, which
+`offset=0.19` corrects.
 
 ---
 
